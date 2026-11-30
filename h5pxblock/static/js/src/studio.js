@@ -110,6 +110,15 @@ function H5PStudioXBlock(runtime, element, args) {
                 if ('notify' in runtime) { //xblock workbench runtime does not have `notify` method
                     runtime.notify('save', { state: 'end' });
                 }
+            },
+            // A refused package (not a zip, no h5p.json...) is a 400 whose JSON names why; nothing was saved.
+            error: function (xhr) {
+                var message = xhr.statusText;
+                try { message = JSON.parse(xhr.responseText).error || message; } catch (e) { /* not JSON */ }
+                $('.progress-bar-container').hide();
+                if ('notify' in runtime) {
+                    runtime.notify('error', { title: gettext('Unable to save'), message: message });
+                }
             }
         });
 

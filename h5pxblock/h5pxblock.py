@@ -39,8 +39,11 @@ except ModuleNotFoundError:
     from importlib import resources as importlib_resources
 
 from h5pxblock.utils import (
+    H5PPackageError,
+    check_h5p_package,
     cloud_key_from_url,
     get_h5p_storage,
+    save_original_package,
     str2bool,
     unpack_and_upload_on_cloud,
     unpack_package_local_path,
@@ -56,6 +59,15 @@ H5P_ROOT = os.path.join(settings.MEDIA_ROOT, "h5pxblockmedia")
 H5P_URL = os.path.join(settings.MEDIA_URL, "h5pxblockmedia")
 
 H5P_STORAGE = get_h5p_storage()
+
+
+# Why an uploaded file was refused (H5PPackageError.reason), as Studio's editor says it.
+PACKAGE_ERRORS = {
+    "not_zip": _("This file isn't an H5P package: upload an .h5p or .zip file."),
+    "empty": _("This H5P package is empty."),
+    "no_h5p_json": _("This file isn't an H5P package: it has no h5p.json at its top level."),
+    "unsafe_path": _("This H5P package names files outside its own folder, so it can't be used."),
+}
 
 
 class SubmissionStatus(Enum):
@@ -217,11 +229,20 @@ class H5PPlayerXBlock(XBlock, CompletableXBlockMixin):
 
     @property
     def get_block_path_prefix(self):
+        """
+        Where this block's unpacked content goes: <org>/<course>/<run>/<block id>.
+
+        The run is part of it because a rerun keeps its block ids: without it, replacing the package in a rerun
+        overwrote the original run's content. Content uploaded before this keeps the URL stored in
+        h5p_content_json_path (<org>/<course>/<block id>), so it plays on; the next upload goes under the run.
+        """
         # In worbench self.location is a mock object so we have to use usage_id
         if 'Workbench' in self.runtime.__class__.__name__:
             return str(self.scope_ids.usage_id)
         else:
-            return os.path.join(self.location.org, self.location.course, self.location.block_id)
+            return os.path.join(
+                self.location.org, self.location.course, self.location.run, self.location.block_id
+            )
 
     @property
     def h5p_content_url(self):
@@ -303,6 +324,8 @@ class H5PPlayerXBlock(XBlock, CompletableXBlockMixin):
         frag.add_javascript(self.resource_string("static/js/src/h5pxblock.js"))
         user_service = self.runtime.service(self, 'user')
         user = user_service.get_current_user()
+        # A user without an email (an anonymous preview, an account made without one) has emails == [].
+        user_email = user.emails[0] if getattr(user, "emails", None) else ""
         save_freq = self.save_freq if self.save_freq > 0 else False
         frag.initialize_js(
             'H5PPlayerXBlock',
@@ -314,7 +337,7 @@ class H5PPlayerXBlock(XBlock, CompletableXBlockMixin):
                 "fullScreen": self.show_fullscreen,
                 "saveFreq": save_freq,
                 "user_full_name": user.full_name,
-                "user_email": user.emails[0],
+                "user_email": user_email,
                 "userData": self.interaction_data,
                 "customJsPath": self.runtime.local_resource_url(self, "public/js/h5pcustom.js"),
                 "h5pJsonPath": self.h5p_player_content_url
@@ -352,22 +375,10 @@ class H5PPlayerXBlock(XBlock, CompletableXBlockMixin):
         self.points, self.weight = self.validate_score(points, weight)
 
         if hasattr(request.params["h5p_content_bundle"], "file"):
-            h5p_package = request.params["h5p_content_bundle"].file
-
-            meta_data = {
-                "name": h5p_package.name,
-                "upload_time": timezone.now().strftime(DateTime.DATETIME_FORMAT),
-                "size": h5p_package.size,
-            }
-            self.h5p_content_meta = meta_data
-            if self.store_content_on_local_fs:
-                unpack_package_local_path(h5p_package, self.local_storage_path)
-                self.h5p_content_json_path = self.h5p_content_url
-            else:
-                unpack_and_upload_on_cloud(
-                    h5p_package, H5P_STORAGE, self.cloud_storage_path
-                )
-                self.h5p_content_json_path = H5P_STORAGE.url(self.cloud_storage_path)
+            try:
+                self.store_package(request.params["h5p_content_bundle"].file)
+            except H5PPackageError as error:
+                raise JsonHandlerError(400, self.ugettext(PACKAGE_ERRORS[error.reason])) from None
         elif request.params["h5_content_path"]:
             self.h5p_content_json_path = request.params["h5_content_path"]
 
@@ -376,6 +387,31 @@ class H5PPlayerXBlock(XBlock, CompletableXBlockMixin):
             content_type="application/json",
             charset="utf8",
         )
+
+    def store_package(self, package):
+        """
+        Check an uploaded .h5p/.zip, unpack it into this block's storage and point the player at it.
+
+        `package` is a file object with `name` and `size`. A file that can't be H5P content raises H5PPackageError
+        (its `reason`) before anything is stored or changed. With SAVE_H5P_ORIGINAL_FILE on, the file itself is kept
+        too, and h5p_content_meta's `original` names it.
+        """
+        check_h5p_package(package)
+        meta_data = {
+            "name": package.name,
+            "upload_time": timezone.now().strftime(DateTime.DATETIME_FORMAT),
+            "size": package.size,
+        }
+        if self.store_content_on_local_fs:
+            unpack_package_local_path(package, self.local_storage_path)
+            self.h5p_content_json_path = self.h5p_content_url
+        else:
+            unpack_and_upload_on_cloud(package, H5P_STORAGE, self.cloud_storage_path)
+            self.h5p_content_json_path = H5P_STORAGE.url(self.cloud_storage_path)
+        if getattr(settings, "SAVE_H5P_ORIGINAL_FILE", False):
+            original = os.path.join("h5pxblockmedia-original", self.get_block_path_prefix, os.path.basename(package.name))
+            meta_data["original"] = save_original_package(package, H5P_STORAGE, original)
+        self.h5p_content_meta = meta_data
 
     @staticmethod
     def validate_score(points: int, weight: int) -> None:

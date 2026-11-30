@@ -94,3 +94,15 @@ pip install git+https://github.com/openedx/i18n-tools
 with all the translations.
 1. Run `make compile_translations`, this will generate the `text.mo` file.
 1. Create a pull request with your changes.
+
+## Blend-ed fork (blend-ed/h5pxblock)
+
+Changes on top of edly-io/h5pxblock 0.2.19:
+
+- **0.2.20**
+  - New uploads go under `<org>/<course>/<run>/<block id>`, so replacing a package in a rerun no longer overwrites the original run's content. Content uploaded before keeps its stored URL and plays on.
+  - Uploaded files are checked before anything is stored. A file that isn't a zip, has no `h5p.json` at its top level, or names files outside its folder is refused with a reason: Studio shows it, and `H5PPackageError.reason` carries it for API callers. Before, a bad zip was only logged and the editor said it was saved.
+  - `H5PPlayerXBlock.store_package(file)` is the one way a package is stored, used by Studio's editor and by Blend-ed v5's own editor.
+  - With `SAVE_H5P_ORIGINAL_FILE` on, the uploaded file itself is kept under `h5pxblockmedia-original/…`, and `h5p_content_meta.original` names it. The setting was read nowhere before.
+  - Studio's preview loads h5p-standalone 3.7.0, the same version as the LMS (it used 3.5.1).
+  - The player no longer fails for a user without an email.
