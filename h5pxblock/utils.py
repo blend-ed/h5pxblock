@@ -83,6 +83,41 @@ def cloud_key_from_url(url):
     return path[idx + 1:].rstrip("/")
 
 
+class H5PPackageError(ValueError):
+    """An uploaded file that can't be H5P content; `reason` says why (not_zip, no_h5p_json, unsafe_path, empty)."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _safe_name(name):
+    """Whether a zip entry name stays inside the folder it is unpacked into."""
+    if not name or name.startswith(("/", "\\")) or "\\" in name or ":" in name.split("/")[0]:
+        return False
+    return ".." not in name.split("/")
+
+
+def check_h5p_package(package):
+    """
+    Refuse a file that can't be H5P content, before anything is stored: it must be a zip, hold h5p.json at its root,
+    and name no entry outside the folder it is unpacked into. Raises H5PPackageError; returns the entry names.
+    """
+    if not is_zipfile(package):
+        raise H5PPackageError("not_zip")
+    package.seek(0)
+    with ZipFile(package, "r") as h5p_zip:
+        names = h5p_zip.namelist()
+    package.seek(0)
+    if not names:
+        raise H5PPackageError("empty")
+    if any(not _safe_name(name) for name in names):
+        raise H5PPackageError("unsafe_path")
+    if "h5p.json" not in names:
+        raise H5PPackageError("no_h5p_json")
+    return names
+
+
 def str2bool(val):
     """ Converts string value to boolean"""
     return val in ['True', 'true', '1']
@@ -125,12 +160,9 @@ def unpack_package_local_path(package, path):
     """
     Unpacks a zip file in local path
     """
+    check_h5p_package(package)
     delete_path(path)
     os.makedirs(path)
-
-    if not is_zipfile(package):
-        log.error('%s is not a valid zip', package.name)
-        return
 
     with ZipFile(package, 'r') as h5p_zip:
         log.info('Extracting all the files now from %s', package.name)
@@ -141,10 +173,7 @@ def unpack_and_upload_on_cloud(package, storage, path):
     """
     Unpacks a zip file and upload it on cloud storage
     """
-    if not is_zipfile(package):
-        log.error('%s is not a valid zip', package.name)
-        return
-
+    check_h5p_package(package)
     delete_existing_files_cloud(storage, path)
 
     with ZipFile(package, 'r') as h5p_zip:
@@ -154,3 +183,13 @@ def unpack_and_upload_on_cloud(package, storage, path):
                 if not os.path.basename(real_path) in {"", ".", ".."}:  # skip invalid or dangerous paths
                     future = executor.submit(storage.save, real_path, ContentFile(h5p_zip.read(zipfile_name)))
                     future.add_done_callback(future_result_handler)
+
+
+def save_original_package(package, storage, path):
+    """Keep the uploaded file itself at `path` (SAVE_H5P_ORIGINAL_FILE), replacing any earlier one; returns its key."""
+    package.seek(0)
+    if storage.exists(path):
+        storage.delete(path)
+    saved = storage.save(path, ContentFile(package.read()))
+    package.seek(0)
+    return saved
