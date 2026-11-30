@@ -362,6 +362,23 @@ class H5PPlayerXBlock(XBlock, CompletableXBlockMixin):
 
     @XBlock.handler
     def studio_submit(self, request, suffix=""):
+        """
+        Save Studio's editor form. Everything is checked before any field is set: Studio saves the block after a
+        handler returns, whatever it answers, so a refused package (or score) must leave the block as it was. A
+        refusal answers 400 with {"error": why}; this is a plain handler, so a JsonHandlerError would be a 500.
+        """
+        try:
+            points, weight = self.validate_score(request.params["points"], request.params["weight"])
+        except JsonHandlerError as error:
+            return self._refusal(error.message)
+        bundle = request.params["h5p_content_bundle"]
+        package = bundle.file if hasattr(bundle, "file") else None
+        if package is not None:
+            try:
+                check_h5p_package(package)
+            except H5PPackageError as error:
+                return self._refusal(self.ugettext(PACKAGE_ERRORS[error.reason]))
+
         self.display_name = request.params["display_name"]
         self.show_frame = str2bool(request.params["show_frame"])
         self.show_copyright = str2bool(request.params["show_copyright"])
@@ -370,15 +387,10 @@ class H5PPlayerXBlock(XBlock, CompletableXBlockMixin):
         self.has_score = str2bool(request.params["is_scorable"])
         self.save_freq = request.params["save_freq"]
         self.icon_class = "problem" if self.has_score else "h5p"
-        points = request.params["points"]
-        weight = request.params["weight"]
-        self.points, self.weight = self.validate_score(points, weight)
+        self.points, self.weight = points, weight
 
-        if hasattr(request.params["h5p_content_bundle"], "file"):
-            try:
-                self.store_package(request.params["h5p_content_bundle"].file)
-            except H5PPackageError as error:
-                raise JsonHandlerError(400, self.ugettext(PACKAGE_ERRORS[error.reason])) from None
+        if package is not None:
+            self.store_package(package)
         elif request.params["h5_content_path"]:
             self.h5p_content_json_path = request.params["h5_content_path"]
 
@@ -387,6 +399,12 @@ class H5PPlayerXBlock(XBlock, CompletableXBlockMixin):
             content_type="application/json",
             charset="utf8",
         )
+
+    @staticmethod
+    def _refusal(message):
+        """A 400 Studio's editor shows: {"error": message}."""
+        return Response(json.dumps({"error": message}), status=400, content_type="application/json",
+                        charset="utf8")
 
     def store_package(self, package):
         """

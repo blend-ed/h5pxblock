@@ -75,3 +75,55 @@ def test_keeps_the_original_file_when_asked(tmp_path, monkeypatch):
         Block.store_package(block, _package("keep.h5p"))
     assert block.h5p_content_meta["original"].endswith("keep.h5p")
     assert storage.exists(block.h5p_content_meta["original"])
+
+
+class _Params(dict):
+    pass
+
+
+class _Bundle:
+    def __init__(self, package):
+        self.file = package
+
+
+def _request(package, points="100"):
+    request = types.SimpleNamespace()
+    request.params = _Params({
+        "display_name": "Changed", "show_frame": "true", "show_copyright": "false", "show_h5p": "false",
+        "show_fullscreen": "true", "is_scorable": "true", "save_freq": "30", "points": points, "weight": "1",
+        "h5p_content_bundle": _Bundle(package) if package is not None else "", "h5_content_path": "",
+    })
+    return request
+
+
+def _studio_fake(tmp_path):
+    fake = _fake(tmp_path)
+    fake.display_name = "Original"
+    fake.ugettext = lambda text: text
+    fake.validate_score = Block.validate_score
+    fake._refusal = Block._refusal
+    fake.store_package = lambda package: Block.store_package(fake, package)
+    return fake
+
+
+def test_studio_refuses_a_bad_package_with_a_400_and_changes_nothing(tmp_path):
+    block = _studio_fake(tmp_path)
+    response = Block.studio_submit(block, _request(_package("bad.zip", entries=("x.json",))))
+    assert response.status_code == 400
+    assert "h5p.json" in response.json["error"]
+    assert block.display_name == "Original"
+    assert block.h5p_content_meta == {}
+
+
+def test_studio_refuses_a_bad_score_with_a_400_and_changes_nothing(tmp_path):
+    block = _studio_fake(tmp_path)
+    response = Block.studio_submit(block, _request(None, points="-1"))
+    assert response.status_code == 400
+    assert block.display_name == "Original"
+
+
+def test_studio_saves_a_good_package(tmp_path):
+    block = _studio_fake(tmp_path)
+    response = Block.studio_submit(block, _request(_package("good.h5p")))
+    assert response.status_code == 200
+    assert (block.display_name, block.h5p_content_meta["name"]) == ("Changed", "good.h5p")
